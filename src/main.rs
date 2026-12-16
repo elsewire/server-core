@@ -156,14 +156,39 @@ impl Core {
 }
 
 static TOTAL: AtomicU64 = AtomicU64::new(0);
-static LIMITED: AtomicU64 = AtomicU64::new(0);
-static ERRORS: AtomicU64 = AtomicU64::new(0);
+static FAILURES: Failures = Failures {
+    limited: AtomicU64::new(0),
+    unavailable: AtomicU64::new(0),
+};
+
+struct Failures {
+    limited: AtomicU64,
+    unavailable: AtomicU64,
+}
+
+impl Failures {
+    fn observe(&self, result: &Reply) {
+        // Upstream services return application failures in a successful HTTP response.
+        let counter = match result {
+            Err(Fault::Limited(_)) => &self.limited,
+            Err(Fault::Unavailable) => &self.unavailable,
+            Ok(Outcome::Error(error)) => match error.code.as_str() {
+                "rate_limited" => &self.limited,
+                "unavailable" => &self.unavailable,
+                _ => return,
+            },
+            _ => return,
+        };
+        counter.fetch_add(1, Relaxed);
+    }
+}
+
 fn metrics() -> String {
     format!(
         "elsewire_requests_total {}\nelsewire_requests_rejected_total {}\nelsewire_requests_unavailable_total {}\n",
         TOTAL.load(Relaxed),
-        LIMITED.load(Relaxed),
-        ERRORS.load(Relaxed)
+        FAILURES.limited.load(Relaxed),
+        FAILURES.unavailable.load(Relaxed)
     )
 }
 
@@ -175,7 +200,7 @@ async fn endpoint(
     TOTAL.fetch_add(1, Relaxed);
     // Acquire before buffering the body so slow uploads share the same bound.
     let Ok(_slot) = core.capacity.try_acquire() else {
-        LIMITED.fetch_add(1, Relaxed);
+        FAILURES.limited.fetch_add(1, Relaxed);
         return reply(Err(Fault::Limited(1)));
     };
     let ip = if core.trust_proxy {
@@ -200,15 +225,7 @@ async fn endpoint(
         Ok(request) => core.process(ip, request).await,
         Err(_) => Err(Fault::Invalid),
     };
-    match result {
-        Err(Fault::Limited(_)) => {
-            LIMITED.fetch_add(1, Relaxed);
-        }
-        Err(Fault::Unavailable) => {
-            ERRORS.fetch_add(1, Relaxed);
-        }
-        _ => (),
-    }
+    FAILURES.observe(&result);
     reply(result)
 }
 
@@ -218,6 +235,21 @@ async fn main() -> io::Result<()> {
         .route("/v1", post(endpoint))
         .with_state(Arc::new(Core::new()?));
     serve_core(app, metrics).await
+}
+
+#[test]
+fn count_local_and_forwarded_failures_once() {
+    let failures = Failures {
+        limited: AtomicU64::new(0),
+        unavailable: AtomicU64::new(0),
+    };
+    for fault in [Fault::Limited(60), Fault::Unavailable, Fault::Credentials] {
+        failures.observe(&Err(fault));
+        failures.observe(&Ok(Outcome::Error(fault.into())));
+    }
+    failures.observe(&Ok(Outcome::Ok(api::Empty {})));
+    assert_eq!(failures.limited.load(Relaxed), 2);
+    assert_eq!(failures.unavailable.load(Relaxed), 2);
 }
 
 #[tokio::test]
