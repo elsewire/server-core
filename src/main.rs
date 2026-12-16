@@ -1,10 +1,9 @@
 //! Public protobuf endpoint. Core authenticates every messaging call through identity.
 use axum::{
-    Router,
+    RequestExt, Router,
     body::Bytes,
-    extract::{ConnectInfo, State},
-    http::HeaderMap,
-    response::Response,
+    extract::{ConnectInfo, Request, State},
+    response::{IntoResponse, Response},
     routing::post,
 };
 use elsewire_protocol::{self as api, request::Op, response::Result as Outcome};
@@ -102,9 +101,14 @@ impl Core {
         if !response.status().is_success() {
             return Err(Fault::Unavailable);
         }
-        let mut buffer = Vec::new();
+        const MAX_RESPONSE: usize = 1024 * 1024;
+        let size = response.content_length().unwrap_or_default();
+        if size > MAX_RESPONSE as u64 {
+            return Err(Fault::Unavailable);
+        }
+        let mut buffer = Vec::with_capacity(size as usize);
         while let Some(chunk) = response.chunk().await.map_err(|_| Fault::Unavailable)? {
-            if buffer.len() + chunk.len() > 1024 * 1024 {
+            if buffer.len() + chunk.len() > MAX_RESPONSE {
                 return Err(Fault::Unavailable);
             }
             buffer.extend_from_slice(&chunk);
@@ -121,13 +125,12 @@ impl Core {
             .lock()
             .map_err(|_| Fault::Unavailable)?
             .check(ip, op, Instant::now())?;
-        let _slot = self.capacity.try_acquire().map_err(|_| Fault::Limited(1))?;
         let response: api::Response = match op {
-            Op::Send(_) | Op::CatchUp(_) | Op::Delivered(_) => {
-                let recipient = if let Op::Send(send) = op {
-                    Some(send.recipient.clone().ok_or(Fault::Invalid)?)
-                } else {
-                    None
+            Op::Send(_) | Op::Upload(_) | Op::Download(_) | Op::CatchUp(_) | Op::Delivered(_) => {
+                let recipient = match op {
+                    Op::Send(send) => Some(send.recipient.clone().ok_or(Fault::Invalid)?),
+                    Op::Upload(upload) => Some(upload.recipient.clone().ok_or(Fault::Invalid)?),
+                    _ => None,
                 };
                 let auth = Authorize {
                     token: std::mem::take(&mut request.token),
@@ -167,13 +170,18 @@ fn metrics() -> String {
 async fn endpoint(
     State(core): State<Arc<Core>>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
-    headers: HeaderMap,
-    body: Bytes,
+    request: Request,
 ) -> Response {
     TOTAL.fetch_add(1, Relaxed);
+    // Acquire before buffering the body so slow uploads share the same bound.
+    let Ok(_slot) = core.capacity.try_acquire() else {
+        LIMITED.fetch_add(1, Relaxed);
+        return reply(Err(Fault::Limited(1)));
+    };
     let ip = if core.trust_proxy {
         // Only enable when the sole upstream proxy overwrites this field.
-        match headers
+        match request
+            .headers()
             .get("x-real-ip")
             .and_then(|v| v.to_str().ok())
             .and_then(|v| v.parse().ok())
@@ -183,6 +191,10 @@ async fn endpoint(
         }
     } else {
         peer.ip()
+    };
+    let body = match request.extract::<Bytes, _>().await {
+        Ok(body) => body,
+        Err(rejection) => return rejection.into_response(),
     };
     let result = match api::Request::decode(body) {
         Ok(request) => core.process(ip, request).await,
@@ -206,4 +218,36 @@ async fn main() -> io::Result<()> {
         .route("/v1", post(endpoint))
         .with_state(Arc::new(Core::new()?));
     serve_core(app, metrics).await
+}
+
+#[tokio::test]
+async fn overload_precedes_body_extraction_and_releases_capacity() {
+    use axum::{body::Body, http::StatusCode};
+    let core = Arc::new(Core {
+        client: Client::new(),
+        identity: Url::parse("https://identity.invalid").unwrap(),
+        messaging: Url::parse("https://messaging.invalid").unwrap(),
+        limits: Mutex::default(),
+        capacity: Semaphore::new(1),
+        trust_proxy: false,
+    });
+    let too_large = || {
+        endpoint(
+            State(core.clone()),
+            ConnectInfo("127.0.0.1:8080".parse().unwrap()),
+            Request::new(Body::from(vec![0; 2 * 1024 * 1024 + 1])),
+        )
+    };
+    let slot = core.capacity.try_acquire().unwrap();
+    let rejected = too_large().await;
+    let payload = axum::body::to_bytes(rejected.into_body(), 128)
+        .await
+        .unwrap();
+    assert_eq!(
+        api::Response::decode(payload).unwrap().result,
+        Some(Outcome::Error(Fault::Limited(1).into()))
+    );
+    drop(slot);
+    assert_eq!(too_large().await.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(core.capacity.available_permits(), 1);
 }

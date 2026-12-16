@@ -19,6 +19,15 @@ impl From<sqlx::Error> for Fault {
 
 /// Each service owns its database. Apply the first schema once, even on parallel startup.
 pub async fn database(service: &'static str, schema: &'static str) -> io::Result<PgPool> {
+    database_with_migrations(service, &[schema]).await
+}
+
+/// Apply the missing suffix of an append-only, one-based list of migrations.
+/// Refuse downgrades and databases owned by another service.
+pub async fn database_with_migrations(
+    service: &'static str,
+    schemas: &[&str],
+) -> io::Result<PgPool> {
     let url = match env::var("DATABASE_URL_FILE") {
         Ok(path) => std::fs::read_to_string(path)?,
         Err(_) => setting("DATABASE_URL")?,
@@ -45,13 +54,13 @@ pub async fn database(service: &'static str, schema: &'static str) -> io::Result
         .connect_with(options)
         .await
         .map_err(|_| io::Error::other("Cannot connect to PostgreSQL"))?;
-    migrate(&pool, service, schema)
+    migrate(&pool, service, schemas)
         .await
-        .map_err(|_| io::Error::other("Cannot apply initial database schema"))?;
+        .map_err(|_| io::Error::other("Cannot apply database schema"))?;
     Ok(pool)
 }
 
-async fn migrate(pool: &PgPool, service: &str, schema: &str) -> Result<(), sqlx::Error> {
+async fn migrate(pool: &PgPool, service: &str, schemas: &[&str]) -> Result<(), sqlx::Error> {
     let mut tx = pool.begin().await?;
     sqlx::query("SELECT pg_advisory_xact_lock(20261216)")
         .execute(&mut *tx)
@@ -61,20 +70,28 @@ async fn migrate(pool: &PgPool, service: &str, schema: &str) -> Result<(), sqlx:
         sqlx::query_as("SELECT service, version FROM elsewire_schema")
             .fetch_optional(&mut *tx)
             .await?;
-    match installed {
-        None => {
-            sqlx::raw_sql(schema).execute(&mut *tx).await?;
-            sqlx::query("INSERT INTO elsewire_schema VALUES ($1,1)")
-                .bind(service)
-                .execute(&mut *tx)
-                .await?;
+    let version = i32::try_from(schemas.len())
+        .map_err(|_| sqlx::Error::Protocol("Too many migrations".into()))?;
+    let applied = match installed {
+        None if version > 0 => 0,
+        Some((owner, installed)) if owner == service && (1..=version).contains(&installed) => {
+            installed
         }
-        Some((owner, 1)) if owner == service => (),
         _ => {
             return Err(sqlx::Error::Protocol(
                 "Wrong service or schema version".into(),
             ));
         }
+    };
+    for schema in &schemas[applied as usize..] {
+        sqlx::raw_sql(schema).execute(&mut *tx).await?;
+    }
+    if applied != version {
+        sqlx::query("INSERT INTO elsewire_schema VALUES ($1,$2) ON CONFLICT(service) DO UPDATE SET version=EXCLUDED.version")
+            .bind(service)
+            .bind(version)
+            .execute(&mut *tx)
+            .await?;
     }
     tx.commit().await
 }
