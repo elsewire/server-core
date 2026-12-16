@@ -12,9 +12,9 @@ use std::{env, io, net::SocketAddr, time::Duration};
 #[cfg(feature = "database")]
 mod private;
 #[cfg(feature = "database")]
-pub use private::{database, serve_private};
+pub use private::{database, database_with_migrations, serve_private};
 
-/// Internal request from core to identity. Only Send requires a recipient.
+/// Internal request from core to identity. Send and Upload require a recipient.
 #[derive(Clone, PartialEq, Message)]
 pub struct Authorize {
     #[prost(bytes, tag = "1")]
@@ -57,6 +57,8 @@ pub enum Fault {
     AccountExists,
     NotFound,
     Conflict,
+    FileTooLarge,
+    QuotaExceeded,
     Limited(u32),
     Unavailable,
 }
@@ -73,6 +75,8 @@ impl From<Fault> for api::Failure {
             UsernameTaken => ("username_taken", 0),
             AccountExists => ("account_exists", 0),
             NotFound => ("not_found", 0),
+            FileTooLarge => ("file_too_large", 0),
+            QuotaExceeded => ("quota_exceeded", 0),
             Conflict => ("conflict", 0),
             Limited(delay) => ("rate_limited", delay),
             Unavailable => ("unavailable", 2),
@@ -117,7 +121,7 @@ fn bind(key: &'static str, fallback: &str) -> io::Result<SocketAddr> {
 
 fn limited(router: Router) -> Router {
     router
-        .layer(DefaultBodyLimit::max(64 * 1024))
+        .layer(DefaultBodyLimit::max(320 * 1024))
         .layer(axum::middleware::from_fn(deadline))
 }
 

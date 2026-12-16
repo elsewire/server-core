@@ -1,8 +1,8 @@
 # Elsewire Core
 
-Core routes [Awakening 0.1.0](https://github.com/elsewire/protocol) requests from `POST /v1` to [Identity](https://github.com/elsewire/server-identity) and [Messaging](https://github.com/elsewire/server-messaging). This early release serves a single instance.
+Core routes [Elsewire 0.2.0](https://github.com/elsewire/protocol) requests from `POST /v1` to [Identity](https://github.com/elsewire/server-identity) and [Messaging](https://github.com/elsewire/server-messaging). This early release serves a single instance.
 
-Every messaging request requires a fresh session check at Identity. Core removes the bearer token before it sends the verified participant IDs, usernames and operation to Messaging. Clients cannot supply this internal envelope.
+Every messaging request requires a fresh session check at Identity. Core removes the bearer token before it sends the verified participant IDs, usernames and operation to Messaging. Clients cannot supply this internal envelope. Each [upload](https://github.com/elsewire/protocol#attachments) chunk resolves both participants. For downloads, Core forwards the authenticated actor, message ID and offset. Messaging checks access for each chunk.
 
 ## Build and test
 
@@ -32,7 +32,20 @@ Terminate public TLS at the proxy. Restrict its cleartext hop to Core. Expose on
 
 ## Operations
 
-Requests have a 64 KiB body limit. Core permits 128 concurrent operations. Per-IP budgets reset in one-minute windows per Core process. Limits are eight email codes, 30 combined login and signup attempts, 120 lookups, 120 sends and 1,800 other operations. A full table of 8,192 addresses blocks new addresses until the next window. Clients should respect the returned retry delay. Replicas have independent budgets.
+Allow 320 KiB request bodies at the proxy for a 256 KiB chunk and its metadata. Core enforces the 320 KiB limit before decoding. Up to 128 operations can run concurrently, including requests still reading their bodies.
+
+Each Core process enforces the following per-IP limits in one-minute windows. Operations in the same row share a budget.
+
+| Operation | Requests per minute |
+| --- | ---: |
+| Email code | 8 |
+| Login and signup | 30 |
+| Username lookup | 120 |
+| Text send and upload at offset zero | 120 |
+| Subsequent upload chunks and downloads | 12,000 |
+| All other operations | 1,800 |
+
+A full table of 8,192 addresses blocks new addresses until the next window. Clients should respect the returned retry delay. Replicas have independent budgets.
 
 `GET /metrics` exposes aggregate counts for requests, Core throttling and upstream failures. During a signup spike compare these counters with Identity challenge and signup outcomes. Check SMTP delivery and database health. Apply temporary edge throttles across replicas if needed. Avoid logging payloads, headers or mailbox data.
 
