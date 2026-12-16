@@ -18,6 +18,11 @@ impl Limits {
                 Action::Begin(_) => (7, 45),
                 Action::Finish(_) | Action::VerifyTotp(_) => (1, 30),
             },
+            Op::Community(room) => match room.action.as_ref().ok_or(Fault::Invalid)? {
+                elsewire_protocol::community_request::Action::List(_)
+                | elsewire_protocol::community_request::Action::Open(_) => (4, 1800),
+                _ => (3, 120),
+            },
             Op::Lookup(_) => (2, 120),
             Op::Send(_) => (3, 120),
             Op::Upload(part) if part.offset == 0 => (3, 120),
@@ -140,5 +145,40 @@ mod tests {
         limits
             .check(ip, &op, now + std::time::Duration::from_secs(60))
             .unwrap();
+    }
+
+    #[test]
+    fn room_mutations_share_send_budget_but_allow_refresh() {
+        use elsewire_protocol::{CommunityRequest, community_request::Action as RoomAction};
+        let now = Instant::now();
+        let ip = "127.0.0.1".parse().unwrap();
+        let mut limits = Limits::default();
+        let room = |action| {
+            Op::Community(CommunityRequest {
+                action: Some(action),
+            })
+        };
+        let post = room(RoomAction::Post(Default::default()));
+        for _ in 0..120 {
+            limits.check(ip, &post, now).unwrap();
+        }
+        for change in [
+            Op::Send(Default::default()),
+            room(RoomAction::SetMember(Default::default())),
+            room(RoomAction::DeletePost(Default::default())),
+            room(RoomAction::Create(Default::default())),
+        ] {
+            assert_eq!(limits.check(ip, &change, now), Err(Fault::Limited(60)));
+        }
+        limits
+            .check(ip, &room(RoomAction::Open(Default::default())), now)
+            .unwrap();
+        limits
+            .check(ip, &room(RoomAction::List(Default::default())), now)
+            .unwrap();
+        assert_eq!(
+            limits.check(ip, &Op::Community(Default::default()), now),
+            Err(Fault::Invalid)
+        );
     }
 }

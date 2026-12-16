@@ -126,10 +126,21 @@ impl Core {
             .map_err(|_| Fault::Unavailable)?
             .check(ip, op, Instant::now())?;
         let response: api::Response = match op {
-            Op::Send(_) | Op::Upload(_) | Op::Download(_) | Op::CatchUp(_) | Op::Delivered(_) => {
+            Op::Community(_)
+            | Op::Send(_)
+            | Op::Upload(_)
+            | Op::Download(_)
+            | Op::CatchUp(_)
+            | Op::Delivered(_) => {
                 let recipient = match op {
                     Op::Send(send) => Some(send.recipient.clone().ok_or(Fault::Invalid)?),
                     Op::Upload(upload) => Some(upload.recipient.clone().ok_or(Fault::Invalid)?),
+                    Op::Community(room) => match room.action.as_ref().ok_or(Fault::Invalid)? {
+                        api::community_request::Action::SetMember(change) => {
+                            Some(change.target.clone().ok_or(Fault::Invalid)?)
+                        }
+                        _ => None,
+                    },
                     _ => None,
                 };
                 let auth = Authorize {
