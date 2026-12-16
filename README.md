@@ -1,6 +1,8 @@
 # Elsewire Core
 
-Core routes [Elsewire 0.2.0](https://github.com/elsewire/protocol) requests from `POST /v1` to [Identity](https://github.com/elsewire/server-identity) and [Messaging](https://github.com/elsewire/server-messaging). This early release serves a single instance.
+Core routes [Elsewire 0.3.0](https://github.com/elsewire/protocol) requests from `POST /v1` to [Identity](https://github.com/elsewire/server-identity) and [Messaging](https://github.com/elsewire/server-messaging). This early release serves a single instance.
+
+Core forwards authentication challenges, proofs and security polls to [Identity](https://github.com/elsewire/server-identity). Keep request and response bodies out of proxy logs. Configure Identity with the exact origin clients use at the gateway.
 
 Every messaging request requires a fresh session check at Identity. Core removes the bearer token before it sends the verified participant IDs, usernames and operation to Messaging. Clients cannot supply this internal envelope. Each [upload](https://github.com/elsewire/protocol#attachments) chunk resolves both participants. For downloads, Core forwards the authenticated actor, message ID and offset. Messaging checks access for each chunk.
 
@@ -39,7 +41,9 @@ Each Core process enforces the following per-IP limits in one-minute windows. Op
 | Operation | Requests per minute |
 | --- | ---: |
 | Email code | 8 |
-| Login and signup | 30 |
+| Login, signup, auth finish and TOTP verification | 30 |
+| Auth begin | 45 |
+| Auth capabilities and security polls | 240 |
 | Username lookup | 120 |
 | Text send and upload at offset zero | 120 |
 | Subsequent upload chunks and downloads | 12,000 |
@@ -47,7 +51,9 @@ Each Core process enforces the following per-IP limits in one-minute windows. Op
 
 A full table of 8,192 addresses blocks new addresses until the next window. Clients should respect the returned retry delay. Replicas have independent budgets.
 
-`GET /metrics` exposes aggregate counts for requests, Core throttling and upstream failures. During a signup spike compare these counters with Identity challenge and signup outcomes. Check SMTP delivery and database health. Apply temporary edge throttles across replicas if needed. Avoid logging payloads, headers or mailbox data.
+The private `GET /metrics` endpoint counts requests entering the handler. `elsewire_requests_rejected_total` counts rate limits, including Core capacity limits and Identity attempt budgets. `elsewire_requests_unavailable_total` counts upstream transport failures and explicit `unavailable` replies. Authentication denials such as `invalid_credentials` increment neither failure counter.
+
+During a signup spike compare these counters with Identity challenge and signup outcomes. Check SMTP delivery and database health. Apply temporary edge throttles across replicas if needed. Avoid logging payloads, headers or mailbox data.
 
 The [runtime crate](runtime/) supplies internal protobuf types, private mTLS serving and startup migrations to both service binaries. Issue client certificates for Core from a dedicated CA. Anyone with such a certificate can supply participant assertions. Rebuild all affected binaries when changing the internal schema.
 
