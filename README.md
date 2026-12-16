@@ -1,10 +1,12 @@
 # Elsewire Core
 
-Core routes [Elsewire 0.3.0](https://github.com/elsewire/protocol) requests from `POST /v1` to [Identity](https://github.com/elsewire/server-identity) and [Messaging](https://github.com/elsewire/server-messaging). This early release serves a single instance.
+Core routes [Elsewire 0.4.0](https://github.com/elsewire/protocol) requests from `POST /v1` to [Identity](https://github.com/elsewire/server-identity) and [Messaging](https://github.com/elsewire/server-messaging). This early release serves a single instance.
 
 Core forwards authentication challenges, proofs and security polls to [Identity](https://github.com/elsewire/server-identity). Keep request and response bodies out of proxy logs. Configure Identity with the exact origin clients use at the gateway.
 
 Every messaging request requires a fresh session check at Identity. Core removes the bearer token before it sends the verified participant IDs, usernames and operation to Messaging. Clients cannot supply this internal envelope. Each [upload](https://github.com/elsewire/protocol#attachments) chunk resolves both participants. For downloads, Core forwards the authenticated actor, message ID and offset. Messaging checks access for each chunk.
+
+For groups and channels, Identity verifies the caller and resolves the local target of each `SetMember` request, including requests to leave. Messaging checks the caller's [room permissions](https://github.com/elsewire/server-messaging#groups-and-channels) against current membership.
 
 ## Build and test
 
@@ -45,9 +47,9 @@ Each Core process enforces the following per-IP limits in one-minute windows. Op
 | Auth begin | 45 |
 | Auth capabilities and security polls | 240 |
 | Username lookup | 120 |
-| Text send and upload at offset zero | 120 |
+| Direct send, upload at offset zero, room creation, membership changes, posting and deletion | 120 |
 | Subsequent upload chunks and downloads | 12,000 |
-| All other operations | 1,800 |
+| All other operations, including room list and open | 1,800 |
 
 A full table of 8,192 addresses blocks new addresses until the next window. Clients should respect the returned retry delay. Replicas have independent budgets.
 
