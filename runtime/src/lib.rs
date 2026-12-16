@@ -14,7 +14,7 @@ mod private;
 #[cfg(feature = "database")]
 pub use private::{database, database_with_migrations, serve_private};
 
-/// Internal request from core to identity. Send and Upload require a recipient.
+/// Internal request from core to identity. Send, Upload and SetMember require a recipient.
 #[derive(Clone, PartialEq, Message)]
 pub struct Authorize {
     #[prost(bytes, tag = "1")]
@@ -56,6 +56,7 @@ pub enum Fault {
     UsernameTaken,
     AccountExists,
     NotFound,
+    Forbidden,
     Conflict,
     FileTooLarge,
     QuotaExceeded,
@@ -75,6 +76,7 @@ impl From<Fault> for api::Failure {
             UsernameTaken => ("username_taken", 0),
             AccountExists => ("account_exists", 0),
             NotFound => ("not_found", 0),
+            Forbidden => ("forbidden", 0),
             FileTooLarge => ("file_too_large", 0),
             QuotaExceeded => ("quota_exceeded", 0),
             Conflict => ("conflict", 0),
