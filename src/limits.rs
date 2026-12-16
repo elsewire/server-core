@@ -1,10 +1,10 @@
-use elsewire_protocol::request::Op;
+use elsewire_protocol::{auth_request::Action, request::Op};
 use server_runtime::Fault;
 use std::{collections::HashMap, net::IpAddr, time::Instant};
 
 #[derive(Default)]
 pub(super) struct Limits {
-    clients: HashMap<IpAddr, [u32; 6]>,
+    clients: HashMap<IpAddr, [u32; 8]>,
     start: Option<Instant>,
 }
 
@@ -13,6 +13,11 @@ impl Limits {
         let (index, ceiling) = match op {
             Op::RequestCode(_) => (0, 8),
             Op::Login(_) | Op::Signup(_) => (1, 30),
+            Op::Auth(auth) => match auth.action.as_ref().ok_or(Fault::Invalid)? {
+                Action::Security(_) | Action::Capabilities(_) => (6, 240),
+                Action::Begin(_) => (7, 45),
+                Action::Finish(_) | Action::VerifyTotp(_) => (1, 30),
+            },
             Op::Lookup(_) => (2, 120),
             Op::Send(_) => (3, 120),
             Op::Upload(part) if part.offset == 0 => (3, 120),
@@ -42,6 +47,64 @@ impl Limits {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn auth(action: Action) -> Op {
+        Op::Auth(elsewire_protocol::AuthRequest {
+            action: Some(action),
+        })
+    }
+
+    #[test]
+    fn challenges_and_status_have_independent_budgets() {
+        let now = Instant::now();
+        let ip = "127.0.0.1".parse().unwrap();
+        let mut limits = Limits::default();
+        let begin = auth(Action::Begin(Default::default()));
+        for _ in 0..45 {
+            limits.check(ip, &begin, now).unwrap();
+        }
+        assert_eq!(limits.check(ip, &begin, now), Err(Fault::Limited(60)));
+
+        let capabilities = auth(Action::Capabilities(Default::default()));
+        let status = auth(Action::Security(Default::default()));
+        for _ in 0..120 {
+            limits.check(ip, &capabilities, now).unwrap();
+            limits.check(ip, &status, now).unwrap();
+        }
+        for op in [capabilities, status] {
+            assert_eq!(limits.check(ip, &op, now), Err(Fault::Limited(60)));
+        }
+        limits
+            .check(ip, &auth(Action::Finish(Default::default())), now)
+            .unwrap();
+        limits
+            .check(ip, &Op::CatchUp(Default::default()), now)
+            .unwrap();
+    }
+
+    #[test]
+    fn auth_attempt_budget_is_shared_across_primary_methods() {
+        let now = Instant::now();
+        let ip = "127.0.0.1".parse().unwrap();
+        let mut limits = Limits::default();
+        let finish = auth(Action::Finish(Default::default()));
+        let totp = auth(Action::VerifyTotp(Default::default()));
+        let status = auth(Action::Security(Default::default()));
+        for _ in 0..15 {
+            limits.check(ip, &finish, now).unwrap();
+            limits.check(ip, &totp, now).unwrap();
+        }
+        let password = Op::Login(Default::default());
+        for attempt in [finish, totp, password, Op::Signup(Default::default())] {
+            assert_eq!(limits.check(ip, &attempt, now), Err(Fault::Limited(60)));
+        }
+        limits.check(ip, &status, now).unwrap();
+        assert_eq!(
+            limits.check(ip, &Op::Auth(Default::default()), now),
+            Err(Fault::Invalid)
+        );
+    }
+
     #[test]
     fn uploads_share_send_budget_but_continuations_are_independent() {
         let now = Instant::now();
