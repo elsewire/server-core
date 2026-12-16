@@ -1,0 +1,18 @@
+[package]
+name = "server-runtime"
+version = "0.1.0"
+edition = "2024"
+publish = false
+license = "AGPL-3.0-only"
+
+[features]
+database = ["dep:sqlx", "dep:axum-server", "dep:rustls"]
+
+[dependencies]
+elsewire-protocol = { path = "../../protocol" }
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
+tokio = { version = "1", features = ["net", "rt", "macros", "time", "signal"] }
+prost = "0.14"
+axum-server = { version = "0.8", default-features = false, features = ["tls-rustls-no-provider"], optional = true }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"], optional = true }
+sqlx = { version = "0.8.6", default-features = false, features = ["postgres", "runtime-tokio", "tls-rustls-ring"], optional = true }

@@ -1,0 +1,51 @@
+# Elsewire Core
+
+Core routes [Awakening 0.1.0](https://github.com/elsewire/protocol) requests from `POST /v1` to [Identity](https://github.com/elsewire/server-identity) and [Messaging](https://github.com/elsewire/server-messaging). This early release serves a single instance.
+
+Every messaging request requires a fresh session check at Identity. Core removes the bearer token before it sends the verified participant IDs, usernames and operation to Messaging. Clients cannot supply this internal envelope.
+
+## Build and test
+
+Check out [protocol](https://github.com/elsewire/protocol) alongside `server-core` at the same version. Use Rust 1.100.1 with Clippy, a C compiler and `protoc` 3.21.12.
+
+```sh
+cargo build --locked
+cargo test --locked
+cargo clippy --locked --all-targets -- -D warnings
+cargo clippy --manifest-path runtime/Cargo.toml --features database -- -D warnings
+```
+
+## Configure Core
+
+[Standalone](https://github.com/elsewire/standalone) provides development certificates, both services and a loopback gateway. To run Core separately, set these variables and run `cargo run --locked`.
+
+| Variable | Purpose |
+| --- | --- |
+| `EW_IDENTITY_URL`, `EW_MESSAGING_URL` | HTTPS origins with hostnames matching the two server certificates |
+| `EW_CA_FILE` | PEM trust roots for those servers |
+| `EW_CERT_FILE`, `EW_KEY_FILE` | Client certificate chain and matching private key in PEM format |
+| `EW_BIND` | HTTP listener, default `127.0.0.1:8080` |
+| `EW_ADMIN_BIND` | Private HTTP admin listener, default `127.0.0.1:9090` |
+| `EW_TRUST_PROXY` | Default `false`. Set `true` only behind an exclusive proxy that overwrites `X-Real-IP` |
+
+Terminate public TLS at the proxy. Restrict its cleartext hop to Core. Expose only the public route. Keep admin endpoints off the public network. `GET /healthz` checks the Core listener. Check both dependencies separately when requests return `unavailable`. Check certificate names, chains and time validity before retrying. Core refuses upstream redirects and uses the configured service CA only.
+
+## Operations
+
+Requests have a 64 KiB body limit. Core permits 128 concurrent operations. Per-IP budgets reset in one-minute windows per Core process. Limits are eight email codes, 30 combined login and signup attempts, 120 lookups, 120 sends and 1,800 other operations. A full table of 8,192 addresses blocks new addresses until the next window. Clients should respect the returned retry delay. Replicas have independent budgets.
+
+`GET /metrics` exposes aggregate counts for requests, Core throttling and upstream failures. During a signup spike compare these counters with Identity challenge and signup outcomes. Check SMTP delivery and database health. Apply temporary edge throttles across replicas if needed. Avoid logging payloads, headers or mailbox data.
+
+The [runtime crate](runtime/) supplies internal protobuf types, private mTLS serving and startup migrations to both service binaries. Issue client certificates for Core from a dedicated CA. Anyone with such a certificate can supply participant assertions. Rebuild all affected binaries when changing the internal schema.
+
+Identity and Messaging each use up to 12 database connections. SQLx checks connections when they return to the pool. After at least 15 seconds idle, the pool checks them again before reuse. A connection interrupted between checks can return `unavailable`. Retry sends with the original request ID.
+
+## Contributing
+
+Open a focused pull request with the checks you ran. Include a regression test for any routing or rate limit change.
+
+For vulnerabilities, use **Security → Report a vulnerability** on GitHub if available. Otherwise, request a private contact from the maintainers without disclosing details publicly.
+
+## License
+
+Code uses [AGPL-3.0-only](LICENSE). Documentation uses [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). Elsewire branding is reserved.
