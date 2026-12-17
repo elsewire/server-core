@@ -23,6 +23,10 @@ impl Limits {
                 | elsewire_protocol::community_request::Action::Open(_) => (4, 1800),
                 _ => (3, 120),
             },
+            Op::Secret(input) => match input.action.as_ref().ok_or(Fault::Invalid)? {
+                elsewire_protocol::secret_request::Action::Send(_) => (3, 120),
+                elsewire_protocol::secret_request::Action::Poll(_) => (4, 1800),
+            },
             Op::Lookup(_) => (2, 120),
             Op::Send(_) => (3, 120),
             Op::Upload(part) if part.offset == 0 => (3, 120),
@@ -120,6 +124,20 @@ mod tests {
                 .check(ip, &Op::Send(Default::default()), now)
                 .unwrap();
         }
+        use elsewire_protocol::{SecretRequest, secret_request::Action as SecretAction};
+        let secret = |action| {
+            Op::Secret(SecretRequest {
+                action: Some(action),
+                ..Default::default()
+            })
+        };
+        assert_eq!(
+            limits.check(ip, &secret(SecretAction::Send(Default::default())), now),
+            Err(Fault::Limited(60))
+        );
+        limits
+            .check(ip, &secret(SecretAction::Poll(Default::default())), now)
+            .unwrap();
         let mut part = elsewire_protocol::Upload::default();
         assert_eq!(
             limits.check(ip, &Op::Upload(part.clone()), now),

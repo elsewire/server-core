@@ -47,6 +47,32 @@ fn upstream(key: &'static str) -> io::Result<Url> {
     Ok(url)
 }
 
+// Only forward this assertion after Identity authenticates the same token.
+// A public mailbox is an address. Supplying it never grants access.
+fn bind_secret(
+    input: &mut api::SecretRequest,
+    token: &[u8],
+) -> Result<Option<api::AccountId>, Fault> {
+    use api::secret_request::Action;
+    use sha2::{Digest, Sha256};
+
+    if token.len() != 32 {
+        return Err(Fault::Unauthenticated);
+    }
+    input.actor_mailbox = Sha256::new()
+        .chain_update(b"elsewire/secret-mailbox/v1\0")
+        .chain_update(token)
+        .finalize()
+        .to_vec();
+    match input.action.as_ref().ok_or(Fault::Invalid)? {
+        Action::Send(send) => {
+            server_runtime::validate_secret_send(send)?;
+            Ok(Some(send.recipient.clone().ok_or(Fault::Invalid)?))
+        }
+        Action::Poll(_) => Ok(None),
+    }
+}
+
 impl Core {
     fn new() -> io::Result<Self> {
         let mut pem = fs::read(setting("EW_CERT_FILE")?)?;
@@ -120,19 +146,21 @@ impl Core {
         if request.version != 1 {
             return Err(Fault::Version);
         }
-        let op = request.op.as_ref().ok_or(Fault::Invalid)?;
+        let op = request.op.as_mut().ok_or(Fault::Invalid)?;
         self.limits
             .lock()
             .map_err(|_| Fault::Unavailable)?
             .check(ip, op, Instant::now())?;
         let response: api::Response = match op {
-            Op::Community(_)
+            Op::Secret(_)
+            | Op::Community(_)
             | Op::Send(_)
             | Op::Upload(_)
             | Op::Download(_)
             | Op::CatchUp(_)
             | Op::Delivered(_) => {
                 let recipient = match op {
+                    Op::Secret(input) => bind_secret(input, &request.token)?,
                     Op::Send(send) => Some(send.recipient.clone().ok_or(Fault::Invalid)?),
                     Op::Upload(upload) => Some(upload.recipient.clone().ok_or(Fault::Invalid)?),
                     Op::Community(room) => match room.action.as_ref().ok_or(Fault::Invalid)? {
@@ -293,4 +321,44 @@ async fn overload_precedes_body_extraction_and_releases_capacity() {
     drop(slot);
     assert_eq!(too_large().await.status(), StatusCode::PAYLOAD_TOO_LARGE);
     assert_eq!(core.capacity.available_permits(), 1);
+}
+
+#[test]
+fn secret_address_uses_only_the_current_token() {
+    use api::secret_request::Action;
+    let mut input = api::SecretRequest {
+        actor_mailbox: vec![42; 32],
+        action: Some(Action::Poll(Default::default())),
+    };
+    assert_eq!(
+        bind_secret(&mut input, &[0; 31]),
+        Err(Fault::Unauthenticated)
+    );
+    assert_eq!(bind_secret(&mut input, &[0; 32]), Ok(None));
+    let expected = [
+        0xf9, 0x79, 0xfd, 0xbb, 0xcd, 0x30, 0xb4, 0xa3, 0x62, 0xae, 0xae, 0x7d, 0xf8, 0xe0, 0xd9,
+        0x37, 0xb9, 0xc4, 0x6f, 0x97, 0x1f, 0xee, 0x86, 0xcc, 0x71, 0x48, 0xc6, 0x22, 0x51, 0x95,
+        0xaa, 0x36,
+    ];
+    assert_eq!(input.actor_mailbox, expected);
+    let recipient = Some(api::AccountId {
+        instance: "test.invalid".into(),
+        id: 2,
+    });
+    let mut send = api::SecretSend {
+        recipient: recipient.clone(),
+        recipient_mailbox: vec![7; 32],
+        request_id: vec![8; 16],
+        ciphertext: vec![9; 8192],
+    };
+    input.action = Some(Action::Send(send.clone()));
+    assert_eq!(bind_secret(&mut input, &[1; 32]), Ok(recipient));
+    assert_ne!(input.actor_mailbox, expected);
+    send.ciphertext.push(0);
+    input.action = Some(Action::Send(send.clone()));
+    assert_eq!(bind_secret(&mut input, &[0; 32]), Err(Fault::Invalid));
+    send.ciphertext.pop();
+    send.recipient = None;
+    input.action = Some(Action::Send(send));
+    assert_eq!(bind_secret(&mut input, &[0; 32]), Err(Fault::Invalid));
 }
