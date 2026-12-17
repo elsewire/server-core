@@ -1,12 +1,12 @@
 # Elsewire Core
 
-Core is the gateway for one [Elsewire 0.7.0](https://github.com/elsewire/protocol/tree/v0.7.0) instance. It handles `POST /v1`, routes requests to [Identity](https://github.com/elsewire/server-identity) and [Messaging](https://github.com/elsewire/server-messaging), and relays encrypted voice packets.
+Core is the gateway for one Elsewire 0.8.0 instance. It handles Protobuf at `POST /v1` and JSON at `POST /bot/{method}`, routes requests to [Identity](https://github.com/elsewire/server-identity) and [Messaging](https://github.com/elsewire/server-messaging), and relays encrypted voice packets.
 
 Configure Identity with the exact origin clients use at the gateway. Core forwards authentication challenges, proofs and security polls to Identity. The gateway handles bearer tokens, cloud plaintext and Secret Chat routing metadata. Keep request and response bodies out of proxy logs.
 
 ## Routing and authorization
 
-Every messaging request requires a fresh session check at Identity. Core removes the bearer token before it sends the verified participant IDs, usernames and operation to Messaging. Clients cannot supply this internal envelope.
+Every `/v1` messaging request requires a fresh session check at Identity. Core removes the bearer token before it sends the verified participant IDs, usernames and operation to Messaging. Clients cannot supply this internal envelope.
 
 For [Secret Chats](https://github.com/elsewire/protocol#secret-chats), Core overwrites any caller-supplied actor mailbox with the address derived from the session token. Identity authorizes that same token and resolves the recipient account on sends. Messaging checks the authenticated account and mailbox together on polls. A second login on the same account has a different mailbox. Revocation blocks subsequent authorizations. Requests already authorized can finish.
 
@@ -18,6 +18,19 @@ Each [upload](https://github.com/elsewire/protocol#attachments) chunk resolves b
 
 For groups and channels, Identity verifies the caller and resolves the local target of each `SetMember` request, including requests to leave. Messaging checks the caller's [room permissions](https://github.com/elsewire/server-messaging#groups-and-channels) against current membership.
 
+## Bot API
+
+[Provision and test a bot](https://github.com/elsewire/standalone/blob/v0.8.0/BOTS.md) through the same gateway. [Upgrade all three services together](https://github.com/elsewire/standalone/tree/v0.8.0#upgrade-to-080) before enabling bots. Core uses private `POST /internal/bot` over mutual TLS. Identity checks owner sessions or bot tokens. Messaging receives verified profiles and a poll or reply request without credentials. For ordinary sends to bots, Core uses Identity's bot flag to allow only direct cloud text.
+
+Preserve literal paths, reject duplicate headers before folding, and keep credentials out of URLs and logs. Core accepts up to 128 KiB per JSON body, allows four seconds to read it and caps the request at 17 seconds. Long polls wait up to five seconds and recheck credentials before each new read.
+
+Each process admits up to 32 simultaneous bot requests within its 128 shared slots, eight per IP. Up to 16 long polls can run at once, one per bot. The following one-minute budgets are separate from `/v1`.
+
+| Scope | Reads including polls | Send attempts | Owner and metadata writes |
+| --- | ---: | ---: | ---: |
+| Per IP | 1,800 | 240 | 60 |
+| Per verified bot | 600 | 120, up to 60 per peer | IP limit only |
+
 ## Voice relay
 
 Send both ends of a call to **one Core process**. Its [in-memory relay](src/voice.rs) has no shared state or persistent backlog. A restart drops queued packets. No public UDP listener is needed. Clients can try direct local UDP only after both agree, and still check in with Core during direct calls.
@@ -28,7 +41,7 @@ Each process accepts up to 512 inboxes of 16 packets each, with 1–1,400 bytes 
 
 ## Build and test
 
-Check out [protocol](https://github.com/elsewire/protocol) alongside `server-core` at the same version. Use Rust 1.100.1 with Clippy, a C compiler and `protoc` 3.21.12.
+Check out [protocol v0.7.0](https://github.com/elsewire/protocol/tree/v0.7.0) alongside `server-core`. Use Rust 1.100.1 with Clippy, a C compiler and `protoc` 3.21.12.
 
 ```sh
 cargo build --locked
@@ -50,13 +63,13 @@ cargo clippy --manifest-path runtime/Cargo.toml --features database -- -D warnin
 | `EW_ADMIN_BIND` | Private HTTP admin listener, default `127.0.0.1:9090` |
 | `EW_TRUST_PROXY` | Default `false`. Set `true` only behind an exclusive proxy that overwrites `X-Real-IP` |
 
-Terminate public TLS at the proxy. Restrict its cleartext hop to Core. Expose only the public route. Keep admin endpoints off the public network. `GET /healthz` checks the Core listener. Check both dependencies separately when requests return `unavailable`. Check certificate names, chains and time validity before retrying. Core refuses upstream redirects and uses the configured service CA only.
+Terminate public TLS at the proxy. Restrict its cleartext hop to Core. Expose only `/v1` and the intended `/bot/*` routes. Keep admin endpoints off the public network. `GET /healthz` checks the Core listener. Check both dependencies separately when requests return `unavailable`. Check certificate names, chains and time validity before retrying. Core refuses upstream redirects and uses the configured service CA only.
 
 ## Operations
 
-Allow 320 KiB request bodies at the proxy for a 256 KiB chunk and its metadata. Core enforces the 320 KiB limit before decoding. Up to 128 operations can run concurrently, including requests still reading their bodies.
+For `/v1`, allow 320 KiB request bodies at the proxy for a 256 KiB chunk and its metadata. Core enforces the 320 KiB limit before decoding. Up to 128 operations can run concurrently, including requests still reading their bodies.
 
-Each Core process enforces the following per-IP limits in one-minute windows. Operations in the same row share a budget.
+Each Core process enforces the following per-IP limits for `/v1` in one-minute windows. Operations in the same row share a budget.
 
 | Operation | Requests per minute |
 | --- | ---: |
@@ -88,4 +101,4 @@ For vulnerabilities, use **Security → Report a vulnerability** on GitHub if av
 
 ## License
 
-Code uses [AGPL-3.0-only](LICENSE). Documentation uses [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). Elsewire branding is reserved.
+Elsewire is a project by **Zero HQ**. Code uses [AGPL-3.0-only](LICENSE). Documentation uses [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). Elsewire branding is reserved.
