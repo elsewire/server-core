@@ -1064,12 +1064,13 @@ dependencies = [
 
 [[package]]
 name = "server-core"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "axum",
  "base64 0.22.1",
  "elsewire-protocol",
  "getrandom 0.4.4",
+ "http-body",
  "http-body-util",
  "prost",
  "reqwest",
@@ -1083,7 +1084,7 @@ dependencies = [
 
 [[package]]
 name = "server-runtime"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "axum",
  "elsewire-protocol",

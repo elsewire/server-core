@@ -43,8 +43,17 @@ impl From<api::Failure> for Error {
 pub(super) fn respond(outcome: Result<Value>) -> Response {
     use Error::{ContentType, Fault as Service, TooLarge, UnknownMethod, WrongVerb};
     use StatusCode as S;
-    let error = match outcome {
-        Ok(value) => return json_response(S::OK, json!({"ok": true, "result": value})),
+    #[derive(serde::Serialize)]
+    struct Success {
+        ok: bool,
+        result: Value,
+    }
+    // Serialize the envelope directly. Embedding the result in json! would
+    // copy every nested update before writing it to the response.
+    let error = match outcome.and_then(|result| {
+        serde_json::to_vec(&Success { ok: true, result }).map_err(|_| Fault::Unavailable.into())
+    }) {
+        Ok(body) => return json_response(S::OK, body),
         Err(error) => error,
     };
     let (status, description) = match error {
@@ -71,7 +80,7 @@ pub(super) fn respond(outcome: Result<Value>) -> Response {
     if let Some(seconds) = retry {
         body["parameters"] = json!({"retry_after": seconds});
     }
-    let mut response = json_response(status, body);
+    let mut response = json_response(status, body.to_string());
     if let Some(seconds) = retry {
         response
             .headers_mut()
@@ -91,7 +100,7 @@ pub(super) fn respond(outcome: Result<Value>) -> Response {
     response
 }
 
-fn json_response(status: StatusCode, body: Value) -> Response {
+fn json_response(status: StatusCode, body: impl IntoResponse) -> Response {
     (
         status,
         [
@@ -99,7 +108,7 @@ fn json_response(status: StatusCode, body: Value) -> Response {
             (header::CACHE_CONTROL, "private, no-store"),
             (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
         ],
-        body.to_string(),
+        body,
     )
         .into_response()
 }
@@ -171,8 +180,9 @@ pub(super) fn updates(reply: MessagingReply, bot: &api::AccountId, limit: u32) -
         if incoming.message_id != event.cursor || incoming.recipient.as_ref() != Some(bot) {
             return Err(Fault::Unavailable.into());
         }
-        let incoming = message(incoming, bot, false)?;
-        result.push(json!({"update_id": event.cursor, "message": incoming}));
+        let mut update = json!({"update_id": event.cursor});
+        update["message"] = message(incoming, bot, false)?;
+        result.push(update);
         last = event.cursor;
     }
     Ok(Value::Array(result))
@@ -184,9 +194,9 @@ fn message(msg: api::Message, bot: &api::AccountId, outgoing: bool) -> Result<Va
     let sender = msg.sender.ok_or(Fault::Unavailable)?;
     let recipient = msg.recipient.ok_or(Fault::Unavailable)?;
     let (chat, username) = if outgoing {
-        (recipient, &msg.recipient_username)
+        (&recipient, &msg.recipient_username)
     } else {
-        (sender.clone(), &msg.sender_username)
+        (&sender, &msg.sender_username)
     };
     if !(1..=MAX_ID).contains(&chat.id)
         || chat.instance != bot.instance
@@ -201,11 +211,12 @@ fn message(msg: api::Message, bot: &api::AccountId, outgoing: bool) -> Result<Va
     {
         return Err(Fault::Unavailable.into());
     }
-    Ok(json!({
+    let mut value = json!({
         "message_id": msg.message_id,
         "from": {"id": sender.id, "is_bot": outgoing, "first_name": msg.sender_username, "username": msg.sender_username},
         "date": msg.accepted_at_ms / 1000,
         "chat": {"id": chat.id, "type": "private", "first_name": username, "username": username},
-        "text": msg.text,
-    }))
+    });
+    value["text"] = Value::String(msg.text);
+    Ok(value)
 }
