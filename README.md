@@ -1,6 +1,6 @@
 # Elsewire Core
 
-Core is the gateway for one Elsewire 0.8.0 instance. It handles Protobuf at `POST /v1` and JSON at `POST /bot/{method}`, routes requests to [Identity](https://github.com/elsewire/server-identity) and [Messaging](https://github.com/elsewire/server-messaging), and relays encrypted voice packets.
+Core is the gateway for one Elsewire 0.9.0 instance. It handles Protobuf at `POST /v1` and JSON at `POST /bot/{method}`, routes requests to [Identity](https://github.com/elsewire/server-identity) and [Messaging](https://github.com/elsewire/server-messaging), and relays encrypted voice packets.
 
 Configure Identity with the exact origin clients use at the gateway. Core forwards authentication challenges, proofs and security polls to Identity. The gateway handles bearer tokens, cloud plaintext and Secret Chat routing metadata. Keep request and response bodies out of proxy logs.
 
@@ -20,7 +20,7 @@ For groups and channels, Identity verifies the caller and resolves the local tar
 
 ## Bot API
 
-[Provision and test a bot](https://github.com/elsewire/standalone/blob/v0.8.0/BOTS.md) through the same gateway. [Upgrade all three services together](https://github.com/elsewire/standalone/tree/v0.8.0#upgrade-to-080) before enabling bots. Core uses private `POST /internal/bot` over mutual TLS. Identity checks owner sessions or bot tokens. Messaging receives verified profiles and a poll or reply request without credentials. For ordinary sends to bots, Core uses Identity's bot flag to allow only direct cloud text.
+[Provision and test a bot](https://github.com/elsewire/standalone/blob/v0.9.0/BOTS.md) through the same gateway. [Upgrade all three services together](https://github.com/elsewire/standalone/tree/v0.8.0#upgrade-to-080) before enabling bots. Core uses private `POST /internal/bot` over mutual TLS. Identity checks owner sessions or bot tokens. Messaging receives verified profiles and a poll or reply request without credentials. For ordinary sends to bots, Core uses Identity's bot flag to allow only direct cloud text.
 
 Preserve literal paths, reject duplicate headers before folding, and keep credentials out of URLs and logs. Core accepts up to 128 KiB per JSON body, allows four seconds to read it and caps the request at 17 seconds. Long polls wait up to five seconds and recheck credentials before each new read.
 
@@ -50,9 +50,11 @@ cargo clippy --locked --all-targets -- -D warnings
 cargo clippy --manifest-path runtime/Cargo.toml --features database -- -D warnings
 ```
 
+[Gateway regressions](src/resilience.rs) cover stalled body reads, permit recovery and a blocked Messaging service. In a separate loopback test, 128 catch-up requests competed for capacity while a mock Messaging service waited. Core 0.9.0 admitted 96, returned a retry delay to 32 and served all 100 subsequent voice polls. Core 0.8.0 served none of those polls. Identity stayed responsive throughout.
+
 ## Configure Core
 
-[Standalone](https://github.com/elsewire/standalone) provides development certificates, both services and a loopback gateway. To run Core separately, set these variables and run `cargo run --locked`.
+[Standalone](https://github.com/elsewire/standalone/tree/v0.9.0) provides development certificates, both services and a loopback gateway. To run Core separately, set these variables and run `cargo run --locked`.
 
 | Variable | Purpose |
 | --- | --- |
@@ -67,7 +69,13 @@ Terminate public TLS at the proxy. Restrict its cleartext hop to Core. Expose on
 
 ## Operations
 
-For `/v1`, allow 320 KiB request bodies at the proxy for a 256 KiB chunk and its metadata. Core enforces the 320 KiB limit before decoding. Up to 128 operations can run concurrently, including requests still reading their bodies.
+[Upgrading from 0.8.0](https://github.com/elsewire/standalone/tree/v0.9.0#upgrade-to-090) requires a server switch and a separate gateway recreation for the new Caddy timeouts. The shared runtime sets `READ COMMITTED` on each Identity and Messaging connection before migrations. It leaves PostgreSQL host, database and role defaults unchanged.
+
+For `/v1`, allow 320 KiB request bodies at the proxy for a 256 KiB chunk and its metadata. Core checks the 320 KiB limit before decoding and allows ten seconds to read the body, including uploads. Processing must finish within 19 seconds of starting the body read. A timeout returns `unavailable`. A write may already have reached a service, so reuse the original request ID when retrying operations that support one.
+
+Up to 128 operations can run concurrently, including requests still reading their bodies. Both APIs share a limit of 96 in-flight calls to Messaging. If Messaging stalls, those calls alone cannot exhaust the gateway. Other work, including Identity calls and uploads, can still fill all 128 slots. Each upstream call has a nine-second deadline.
+
+When capacity runs out, Core returns a one-second retry delay. A proxy can lose this response if the connection closes with unread data. For overload and early Bot API errors such as 401 or 404, Core spends up to 50 ms draining rejected bodies with a known length of 1–4,096 bytes. Larger and unknown-length bodies skip this step. This work runs outside the request slots and is limited to 64 drains per process.
 
 Each Core process enforces the following per-IP limits for `/v1` in one-minute windows. Operations in the same row share a budget.
 
@@ -85,7 +93,7 @@ Each Core process enforces the following per-IP limits for `/v1` in one-minute w
 
 A full table of 8,192 addresses blocks new addresses until the next window. Clients should respect the returned retry delay. Replicas have independent budgets.
 
-The private `GET /metrics` endpoint counts requests entering the handler. `elsewire_requests_rejected_total` counts rate limits, including Core capacity limits and Identity attempt budgets. `elsewire_requests_unavailable_total` counts upstream transport failures and explicit `unavailable` replies. Authentication denials such as `invalid_credentials` increment neither failure counter.
+The private `GET /metrics` endpoint counts requests entering the handler. `elsewire_requests_rejected_total` counts rate limits, including Core capacity limits and Identity attempt budgets. `elsewire_requests_unavailable_total` counts handler timeouts, upstream transport failures and explicit `unavailable` replies. Authentication denials such as `invalid_credentials` increment neither failure counter.
 
 During a signup spike compare these counters with Identity challenge and signup outcomes. Check SMTP delivery and database health. Apply temporary edge throttles across replicas if needed. Avoid logging payloads, headers or mailbox data.
 

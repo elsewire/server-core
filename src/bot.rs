@@ -1,7 +1,7 @@
 //! Public JSON endpoint. Only Core constructs private bot service requests.
-use super::{Core, FAILURES, TOTAL};
+use super::{Core, FAILURES, TOTAL, drain_rejected};
 use axum::{
-    body::{HttpBody, to_bytes},
+    body::to_bytes,
     extract::{ConnectInfo, Request, State},
     http::Method as Verb,
     response::Response,
@@ -52,8 +52,11 @@ pub(super) async fn endpoint(
     output::respond(outcome)
 }
 
-async fn handle(core: &Core, peer: SocketAddr, request: Request) -> Result<Value> {
-    let _slot = core.capacity.try_acquire().map_err(|_| Fault::Limited(1))?;
+fn admit<'a>(
+    core: &'a Core,
+    peer: SocketAddr,
+    request: &Request,
+) -> Result<(Method, [u8; 32], impl Drop + use<'a>)> {
     let method = Method::parse(request.uri().path())?;
     if request.method() != Verb::POST {
         return Err(Error::WrongVerb);
@@ -61,16 +64,24 @@ async fn handle(core: &Core, peer: SocketAddr, request: Request) -> Result<Value
     if request.uri().query().is_some() {
         return Err(Fault::Invalid.into());
     }
-    let ip = core.client_ip(peer, &request)?;
-    let _permit = match core.bots.request(ip, method.budget(), Instant::now()) {
-        Ok(permit) => permit,
-        Err(fault) => {
-            drop(_slot);
+    let ip = core.client_ip(peer, request)?;
+    let permit = core.bots.request(ip, method.budget(), Instant::now())?;
+    Ok((method, method.token(request.headers())?, permit))
+}
+
+async fn handle(core: &Core, peer: SocketAddr, request: Request) -> Result<Value> {
+    let Ok(slot) = core.capacity.try_acquire() else {
+        drain_rejected(request).await;
+        return Err(Fault::Limited(1).into());
+    };
+    let (method, token, _permit) = match admit(core, peer, &request) {
+        Ok(admitted) => admitted,
+        Err(error) => {
+            drop(slot);
             drain_rejected(request).await;
-            return Err(fault.into());
+            return Err(error);
         }
     };
-    let token = method.token(request.headers())?;
     let bytes = timeout(
         Duration::from_secs(4),
         to_bytes(request.into_body(), BODY_LIMIT),
@@ -87,26 +98,6 @@ async fn handle(core: &Core, peer: SocketAddr, request: Request) -> Result<Value
         }
     })?;
     execute(core, &core.bots, token, method.decode(&bytes)?).await
-}
-
-// An immediate close with unread data can reset the proxy connection before
-// it sees the 429. Drain only small, known-length bodies outside service slots.
-async fn drain_rejected(request: Request) {
-    const LIMIT: usize = 4096;
-    static DRAINS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(64);
-    if request
-        .body()
-        .size_hint()
-        .exact()
-        .is_some_and(|len| len > 0 && len <= LIMIT as u64)
-        && let Ok(_permit) = DRAINS.try_acquire()
-    {
-        let _ = timeout(
-            Duration::from_millis(50),
-            to_bytes(request.into_body(), LIMIT),
-        )
-        .await;
-    }
 }
 
 trait Services {
@@ -128,7 +119,7 @@ impl Services for Core {
     }
 
     async fn messaging(&self, request: MessagingRequest) -> Result<MessagingReply> {
-        let response: MessagingReply = self.call(&self.messaging, PATH, request).await?;
+        let response: MessagingReply = self.call_messaging(PATH, request).await?;
         if let Some(error) = response.error {
             return Err(error.into());
         }

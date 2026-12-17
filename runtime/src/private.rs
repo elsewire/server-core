@@ -41,6 +41,19 @@ pub async fn database_with_migrations(
     let pool = PgPoolOptions::new()
         .max_connections(12)
         .acquire_timeout(Duration::from_secs(4))
+        // Migrations must see commits made while waiting for the advisory
+        // lock. Single-statement cleanup and budget updates also rely on
+        // read committed semantics, even on a stricter database default.
+        .after_connect(|conn, _| {
+            Box::pin(async move {
+                sqlx::query(
+                    "SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL READ COMMITTED",
+                )
+                .execute(conn)
+                .await?;
+                Ok(())
+            })
+        })
         // SQLx also pings on return. Avoid a second round trip for hot connections.
         .test_before_acquire(false)
         .before_acquire(|conn, meta| {
