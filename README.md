@@ -1,6 +1,6 @@
 # Elsewire Core
 
-Core routes [Elsewire 0.6.0](https://github.com/elsewire/protocol) requests from `POST /v1` to [Identity](https://github.com/elsewire/server-identity) and [Messaging](https://github.com/elsewire/server-messaging). This early release serves a single instance.
+Core is the gateway for one [Elsewire 0.7.0](https://github.com/elsewire/protocol/tree/v0.7.0) instance. It handles `POST /v1`, routes requests to [Identity](https://github.com/elsewire/server-identity) and [Messaging](https://github.com/elsewire/server-messaging), and relays encrypted voice packets.
 
 Configure Identity with the exact origin clients use at the gateway. Core forwards authentication challenges, proofs and security polls to Identity. The gateway handles bearer tokens, cloud plaintext and Secret Chat routing metadata. Keep request and response bodies out of proxy logs.
 
@@ -10,11 +10,21 @@ Every messaging request requires a fresh session check at Identity. Core removes
 
 For [Secret Chats](https://github.com/elsewire/protocol#secret-chats), Core overwrites any caller-supplied actor mailbox with the address derived from the session token. Identity authorizes that same token and resolves the recipient account on sends. Messaging checks the authenticated account and mailbox together on polls. A second login on the same account has a different mailbox. Revocation blocks subsequent authorizations. Requests already authorized can finish.
 
+Core strips usernames, display names and bios from both participant profiles before forwarding Secret Chat requests to Messaging. It rejects poll cursors above the database maximum of 9,223,372,036,854,775,807 before contacting Identity.
+
 Core and Messaging both validate envelope lengths. Only clients verify peer cards and authenticate ciphertext. A successful send can target an inactive mailbox.
 
 Each [upload](https://github.com/elsewire/protocol#attachments) chunk resolves both participants. For downloads, Core forwards the authenticated actor, message ID and offset. Messaging checks access for each chunk.
 
 For groups and channels, Identity verifies the caller and resolves the local target of each `SetMember` request, including requests to leave. Messaging checks the caller's [room permissions](https://github.com/elsewire/server-messaging#groups-and-channels) against current membership.
+
+## Voice relay
+
+Send both ends of a call to **one Core process**. Its [in-memory relay](src/voice.rs) has no shared state or persistent backlog. A restart drops queued packets. No public UDP listener is needed. Clients can try direct local UDP only after both agree, and still check in with Core during direct calls.
+
+Every [voice exchange](https://github.com/elsewire/protocol/tree/v0.7.0#voice-calls) requires Identity authorization before Core drains the sender’s queue. Core derives the source mailbox from the same token. It sees packet sizes, timing and mailbox addresses. Clients authenticate the contents and enforce contact consent. Core does not check whether the destination is online or paired.
+
+Each process accepts up to 512 inboxes of 16 packets each, with 1–1,400 bytes per packet. Delivery expires after two seconds for media and 35 seconds for control. Control has priority under pressure, based on the sender’s untrusted hint. Traffic to unused addresses can occupy slots. A full relay can return a one-second retry delay. Budget for about 25 exchanges per second per relayed endpoint, including a session check on each.
 
 ## Build and test
 
@@ -57,6 +67,7 @@ Each Core process enforces the following per-IP limits in one-minute windows. Op
 | Username lookup | 120 |
 | Direct send, Secret Chat send, upload at offset zero, room creation, membership changes, posting and deletion | 120 |
 | Subsequent upload chunks and downloads | 12,000 |
+| Voice sends and polls | 12,000 |
 | All other operations, including Secret Chat polls, room list and open | 1,800 |
 
 A full table of 8,192 addresses blocks new addresses until the next window. Clients should respect the returned retry delay. Replicas have independent budgets.
