@@ -9,6 +9,8 @@ use elsewire_protocol as api;
 use prost::Message;
 use std::{env, io, net::SocketAddr, time::Duration};
 
+pub mod bot;
+
 #[cfg(feature = "database")]
 mod private;
 #[cfg(feature = "database")]
@@ -30,6 +32,8 @@ pub struct Parties {
     pub actor: Option<api::Profile>,
     #[prost(message, optional, tag = "2")]
     pub recipient: Option<api::Profile>,
+    #[prost(bool, tag = "4")]
+    pub recipient_is_bot: bool,
     #[prost(message, optional, tag = "3")]
     pub error: Option<api::Failure>,
 }

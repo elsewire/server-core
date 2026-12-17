@@ -4,7 +4,7 @@ use axum::{
     body::Bytes,
     extract::{ConnectInfo, Request, State},
     response::{IntoResponse, Response},
-    routing::post,
+    routing::{any, post},
 };
 use elsewire_protocol::{self as api, request::Op, response::Result as Outcome};
 use prost::Message as _;
@@ -21,6 +21,7 @@ use std::{
 };
 use tokio::sync::Semaphore;
 
+mod bot;
 mod limits;
 mod voice;
 
@@ -29,6 +30,7 @@ struct Core {
     identity: Url,
     messaging: Url,
     limits: Mutex<limits::Limits>,
+    bots: bot::Admission,
     voice: Mutex<voice::Relay>,
     capacity: Semaphore,
     trust_proxy: bool,
@@ -121,6 +123,7 @@ impl Core {
             identity: upstream("EW_IDENTITY_URL")?,
             messaging: upstream("EW_MESSAGING_URL")?,
             limits: Mutex::default(),
+            bots: bot::Admission::default(),
             voice: Mutex::default(),
             capacity: Semaphore::new(128),
             trust_proxy: env::var("EW_TRUST_PROXY")
@@ -162,6 +165,23 @@ impl Core {
             buffer.extend_from_slice(&chunk);
         }
         T::decode(buffer.as_slice()).map_err(|_| Fault::Unavailable)
+    }
+
+    fn client_ip(&self, peer: SocketAddr, request: &Request) -> Result<IpAddr, Fault> {
+        if !self.trust_proxy {
+            return Ok(peer.ip());
+        }
+        // Only enable when the sole upstream proxy overwrites this field.
+        let mut values = request.headers().get_all("x-real-ip").iter();
+        let ip = values
+            .next()
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.parse().ok())
+            .ok_or(Fault::Invalid)?;
+        if values.next().is_some() {
+            return Err(Fault::Invalid);
+        }
+        Ok(ip)
     }
 
     async fn process(&self, ip: IpAddr, mut request: api::Request) -> Reply {
@@ -223,6 +243,9 @@ impl Core {
                 }
                 if parties.actor.is_none() {
                     return Err(Fault::Unavailable);
+                }
+                if parties.recipient_is_bot && !matches!(op, Op::Send(_)) {
+                    return Err(Fault::Forbidden);
                 }
                 if matches!(op, Op::Secret(_)) {
                     secret_parties(&mut parties);
@@ -287,19 +310,9 @@ async fn endpoint(
         FAILURES.limited.fetch_add(1, Relaxed);
         return reply(Err(Fault::Limited(1)));
     };
-    let ip = if core.trust_proxy {
-        // Only enable when the sole upstream proxy overwrites this field.
-        match request
-            .headers()
-            .get("x-real-ip")
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.parse().ok())
-        {
-            Some(ip) => ip,
-            None => return reply(Err(Fault::Invalid)),
-        }
-    } else {
-        peer.ip()
+    let ip = match core.client_ip(peer, &request) {
+        Ok(ip) => ip,
+        Err(fault) => return reply(Err(fault)),
     };
     let body = match request.extract::<Bytes, _>().await {
         Ok(body) => body,
@@ -313,12 +326,18 @@ async fn endpoint(
     reply(result)
 }
 
+fn routes(core: Arc<Core>) -> Router {
+    Router::new()
+        .route("/v1", post(endpoint))
+        .route("/bot", any(bot::endpoint))
+        .route("/bot/", any(bot::endpoint))
+        .route("/bot/{*path}", any(bot::endpoint))
+        .with_state(core)
+}
+
 #[tokio::main]
 async fn main() -> io::Result<()> {
-    let app = Router::new()
-        .route("/v1", post(endpoint))
-        .with_state(Arc::new(Core::new()?));
-    serve_core(app, metrics).await
+    serve_core(routes(Arc::new(Core::new()?)), metrics).await
 }
 
 #[test]
@@ -344,6 +363,7 @@ async fn overload_precedes_body_extraction_and_releases_capacity() {
         identity: Url::parse("https://identity.invalid").unwrap(),
         messaging: Url::parse("https://messaging.invalid").unwrap(),
         limits: Mutex::default(),
+        bots: bot::Admission::default(),
         voice: Mutex::default(),
         capacity: Semaphore::new(1),
         trust_proxy: false,
@@ -383,6 +403,7 @@ fn secret_routing_discards_profile_metadata() {
     let mut parties = Parties {
         actor: Some(profile(1)),
         recipient: Some(profile(2)),
+        recipient_is_bot: false,
         error: None,
     };
     secret_parties(&mut parties);
