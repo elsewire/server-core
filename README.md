@@ -1,6 +1,6 @@
 # Elsewire Core
 
-Core is the gateway for one Elsewire 0.9.0 instance. It handles Protobuf at `POST /v1` and JSON at `POST /bot/{method}`, routes requests to [Identity](https://github.com/elsewire/server-identity) and [Messaging](https://github.com/elsewire/server-messaging), and relays encrypted voice packets.
+Core is the gateway for one Elsewire 1.0.0 instance. It handles Protobuf at `POST /v1` and JSON at `POST /bot/{method}`, routes requests to [Identity](https://github.com/elsewire/server-identity/tree/v1.0.0) and [Messaging](https://github.com/elsewire/server-messaging/tree/v1.0.0), and relays encrypted voice packets.
 
 Configure Identity with the exact origin clients use at the gateway. Core forwards authentication challenges, proofs and security polls to Identity. The gateway handles bearer tokens, cloud plaintext and Secret Chat routing metadata. Keep request and response bodies out of proxy logs.
 
@@ -8,19 +8,19 @@ Configure Identity with the exact origin clients use at the gateway. Core forwar
 
 Every `/v1` messaging request requires a fresh session check at Identity. Core removes the bearer token before it sends the verified participant IDs, usernames and operation to Messaging. Clients cannot supply this internal envelope.
 
-For [Secret Chats](https://github.com/elsewire/protocol#secret-chats), Core overwrites any caller-supplied actor mailbox with the address derived from the session token. Identity authorizes that same token and resolves the recipient account on sends. Messaging checks the authenticated account and mailbox together on polls. A second login on the same account has a different mailbox. Revocation blocks subsequent authorizations. Requests already authorized can finish.
+For [Secret Chats](https://github.com/elsewire/protocol/tree/v0.7.0#secret-chats), Core overwrites any caller-supplied actor mailbox with the address derived from the session token. Identity authorizes that same token and resolves the recipient account on sends. Messaging checks the authenticated account and mailbox together on polls. A second login on the same account has a different mailbox. Revocation blocks subsequent authorizations. Requests already authorized can finish.
 
 Core strips usernames, display names and bios from both participant profiles before forwarding Secret Chat requests to Messaging. It rejects poll cursors above the database maximum of 9,223,372,036,854,775,807 before contacting Identity.
 
 Core and Messaging both validate envelope lengths. Only clients verify peer cards and authenticate ciphertext. A successful send can target an inactive mailbox.
 
-Each [upload](https://github.com/elsewire/protocol#attachments) chunk resolves both participants. For downloads, Core forwards the authenticated actor, message ID and offset. Messaging checks access for each chunk.
+Each [upload](https://github.com/elsewire/protocol/tree/v0.7.0#attachments) chunk resolves both participants. For downloads, Core forwards the authenticated actor, message ID and offset. Messaging checks access for each chunk.
 
-For groups and channels, Identity verifies the caller and resolves the local target of each `SetMember` request, including requests to leave. Messaging checks the caller's [room permissions](https://github.com/elsewire/server-messaging#groups-and-channels) against current membership.
+For groups and channels, Identity verifies the caller and resolves the local target of each `SetMember` request, including requests to leave. Messaging checks the caller's [room permissions](https://github.com/elsewire/server-messaging/tree/v1.0.0#groups-and-channels) against current membership.
 
 ## Bot API
 
-[Provision and test a bot](https://github.com/elsewire/standalone/blob/v0.9.0/BOTS.md) through the same gateway. [Upgrade all three services together](https://github.com/elsewire/standalone/tree/v0.8.0#upgrade-to-080) before enabling bots. Core uses private `POST /internal/bot` over mutual TLS. Identity checks owner sessions or bot tokens. Messaging receives verified profiles and a poll or reply request without credentials. For ordinary sends to bots, Core uses Identity's bot flag to allow only direct cloud text.
+[Provision and test a bot](https://github.com/elsewire/standalone/blob/v1.0.0/BOTS.md) through the same gateway. Core uses private `POST /internal/bot` over mutual TLS. Identity checks owner sessions or bot tokens. Messaging receives verified profiles and a poll or reply request without credentials. For ordinary sends to bots, Core uses Identity's bot flag to allow only direct cloud text.
 
 Preserve literal paths, reject duplicate headers before folding, and keep credentials out of URLs and logs. Core accepts up to 128 KiB per JSON body, allows four seconds to read it and caps the request at 17 seconds. Long polls wait up to five seconds and recheck credentials before each new read.
 
@@ -50,11 +50,25 @@ cargo clippy --locked --all-targets -- -D warnings
 cargo clippy --manifest-path runtime/Cargo.toml --features database -- -D warnings
 ```
 
-[Gateway regressions](src/resilience.rs) cover stalled body reads, permit recovery and a blocked Messaging service. In a separate loopback test, 128 catch-up requests competed for capacity while a mock Messaging service waited. Core 0.9.0 admitted 96, returned a retry delay to 32 and served all 100 subsequent voice polls. Core 0.8.0 served none of those polls. Identity stayed responsive throughout.
+Test the [database runtime](runtime/src/private.rs) on a fresh disposable PostgreSQL database. The test checks the statement timeout during migration and on pool connections. It also checks that startup fails if the schema table names more than one owner.
+
+```sh
+(
+  set -e
+  unset DATABASE_URL_FILE
+  db="runtime_test_$$"
+  createdb "$db"
+  trap 'dropdb "$db"' EXIT
+  EW_TEST_DATABASE=disposable DATABASE_URL="postgres:///$db" \
+    cargo test --manifest-path runtime/Cargo.toml --features database -- --ignored
+)
+```
+
+[Gateway regressions](src/resilience.rs) cover stalled body reads, permit recovery and a blocked Messaging service. In a separate loopback test, eight bots held long polls from the same IP. The ninth read received HTTP 429 with a retry delay. A new read succeeded after the polls finished.
 
 ## Configure Core
 
-[Standalone](https://github.com/elsewire/standalone/tree/v0.9.0) provides development certificates, both services and a loopback gateway. To run Core separately, set these variables and run `cargo run --locked`.
+[Standalone](https://github.com/elsewire/standalone/tree/v1.0.0) provides development certificates, both services and a loopback gateway. To run Core separately, set these variables and run `cargo run --locked`.
 
 | Variable | Purpose |
 | --- | --- |
@@ -69,7 +83,11 @@ Terminate public TLS at the proxy. Restrict its cleartext hop to Core. Expose on
 
 ## Operations
 
-[Upgrading from 0.8.0](https://github.com/elsewire/standalone/tree/v0.9.0#upgrade-to-090) requires a server switch and a separate gateway recreation for the new Caddy timeouts. The shared runtime sets `READ COMMITTED` on each Identity and Messaging connection before migrations. It leaves PostgreSQL host, database and role defaults unchanged.
+[Upgrade from 0.9.0](https://github.com/elsewire/standalone/tree/v1.0.0#upgrade-to-100) with all three services together. Identity stays on schema 3 and Messaging stays on schema 5.
+
+Identity and Messaging each need a dedicated database. If startup reports `Cannot apply database schema`, check the database URL, migration permissions and the service and version in `elsewire_schema`. The runtime refuses multiple service rows even when one matches.
+
+The shared runtime sets `READ COMMITTED` on each Identity and Messaging connection. PostgreSQL cancels service statements after four seconds or sooner if the operator configured a shorter timeout. Each connection keeps that limit for its lifetime. Restart Identity and Messaging to apply changed defaults immediately across both pools. Schema migrations use the operator's original statement timeout. These settings leave host, database and role defaults unchanged.
 
 For `/v1`, allow 320 KiB request bodies at the proxy for a 256 KiB chunk and its metadata. Core checks the 320 KiB limit before decoding and allows ten seconds to read the body, including uploads. Processing must finish within 19 seconds of starting the body read. A timeout returns `unavailable`. A write may already have reached a service, so reuse the original request ID when retrying operations that support one.
 
@@ -105,7 +123,7 @@ Identity and Messaging each use up to 12 database connections. SQLx checks conne
 
 Open a focused pull request with the checks you ran. Include a regression test for any routing or rate limit change.
 
-For vulnerabilities, use **Security → Report a vulnerability** on GitHub if available. Otherwise, request a private contact from the maintainers without disclosing details publicly.
+[Report vulnerabilities privately](https://github.com/elsewire/.github/security/advisories/new). Keep sensitive details out of public issues.
 
 ## License
 

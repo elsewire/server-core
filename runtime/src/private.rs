@@ -7,7 +7,7 @@ use rustls::{
     server::WebPkiClientVerifier,
 };
 use sqlx::{
-    ConnectOptions, Connection, PgPool,
+    ConnectOptions, Connection, Executor, PgPool,
     postgres::{PgConnectOptions, PgPoolOptions},
 };
 
@@ -41,15 +41,20 @@ pub async fn database_with_migrations(
     let pool = PgPoolOptions::new()
         .max_connections(12)
         .acquire_timeout(Duration::from_secs(4))
-        // Migrations must see commits made while waiting for the advisory
-        // lock. Single-statement cleanup and budget updates also rely on
-        // read committed semantics, even on a stricter database default.
+        // Migrations and account locks need a fresh snapshot after waiting.
+        // Cancelling a handler can leave PostgreSQL working on its statement
+        // while the pool waits to reclaim the connection. Pin even a shorter
+        // operator limit so a config reload cannot remove the cap mid-session.
         .after_connect(|conn, _| {
             Box::pin(async move {
-                sqlx::query(
-                    "SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL READ COMMITTED",
+                conn.execute(
+                    "SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL READ COMMITTED;
+                     SELECT set_config('statement_timeout',
+                         CASE WHEN current_setting('statement_timeout')::interval
+                                   BETWEEN interval '1 ms' AND interval '4 s'
+                              THEN current_setting('statement_timeout')
+                              ELSE '4s' END, false)",
                 )
-                .execute(conn)
                 .await?;
                 Ok(())
             })
@@ -75,21 +80,24 @@ pub async fn database_with_migrations(
 
 async fn migrate(pool: &PgPool, service: &str, schemas: &[&str]) -> Result<(), sqlx::Error> {
     let mut tx = pool.begin().await?;
+    // Schema changes can outlast the request budget. Restore the operator's
+    // startup timeout only for this transaction, including its advisory lock.
+    sqlx::query("SET LOCAL statement_timeout TO DEFAULT")
+        .execute(&mut *tx)
+        .await?;
     sqlx::query("SELECT pg_advisory_xact_lock(20261216)")
         .execute(&mut *tx)
         .await?;
     sqlx::query("CREATE TABLE IF NOT EXISTS elsewire_schema(service text PRIMARY KEY, version int NOT NULL)").execute(&mut *tx).await?;
-    let installed: Option<(String, i32)> =
-        sqlx::query_as("SELECT service, version FROM elsewire_schema")
-            .fetch_optional(&mut *tx)
+    let installed: Vec<(String, i32)> =
+        sqlx::query_as("SELECT service, version FROM elsewire_schema LIMIT 2")
+            .fetch_all(&mut *tx)
             .await?;
     let version = i32::try_from(schemas.len())
         .map_err(|_| sqlx::Error::Protocol("Too many migrations".into()))?;
-    let applied = match installed {
-        None if version > 0 => 0,
-        Some((owner, installed)) if owner == service && (1..=version).contains(&installed) => {
-            installed
-        }
+    let applied = match installed.as_slice() {
+        [] if version > 0 => 0,
+        [(owner, installed)] if owner == service && (1..=version).contains(installed) => *installed,
         _ => {
             return Err(sqlx::Error::Protocol(
                 "Wrong service or schema version".into(),
@@ -155,5 +163,49 @@ pub async fn serve_private(app: Router, pool: PgPool, metrics: fn() -> String) -
     tokio::select! {
         result = serve_admin(admin, metrics) => result,
         result = server.serve(limited(app).into_make_service()) => result,
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires a fresh disposable PostgreSQL database"]
+async fn migration_and_service_timeouts_and_schema_ownership() {
+    assert_eq!(env::var("EW_TEST_DATABASE").as_deref(), Ok("disposable"));
+    let pool = database(
+        "first",
+        "CREATE TABLE startup AS
+         SELECT setting = reset_val AS preserved
+         FROM pg_settings WHERE name = 'statement_timeout'",
+    )
+    .await
+    .unwrap();
+    assert!(
+        sqlx::query_scalar::<_, bool>("SELECT preserved FROM startup")
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+    );
+    // Check both the migration connection and a newly opened pool member.
+    let mut existing = pool.acquire().await.unwrap();
+    let mut new = pool.acquire().await.unwrap();
+    for conn in [&mut existing, &mut new] {
+        assert!(
+            sqlx::query_scalar::<_, bool>(
+                "SELECT source = 'session'
+                    AND setting::int = least(nullif(reset_val::int, 0), 4000)
+                 FROM pg_settings WHERE name = 'statement_timeout'",
+            )
+            .fetch_one(&mut **conn)
+            .await
+            .unwrap()
+        );
+    }
+
+    // A second owner makes this database ambiguous regardless of row order.
+    sqlx::query("INSERT INTO elsewire_schema VALUES ('second', 1)")
+        .execute(&mut *existing)
+        .await
+        .unwrap();
+    for owner in ["first", "second"] {
+        assert!(migrate(&pool, owner, &["SELECT 1"]).await.is_err());
     }
 }
