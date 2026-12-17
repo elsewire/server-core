@@ -14,7 +14,7 @@ mod private;
 #[cfg(feature = "database")]
 pub use private::{database, database_with_migrations, serve_private};
 
-/// Internal request from core to identity. Send, Upload and SetMember require a recipient.
+/// Internal request from core to identity. Send, SecretSend, Upload and SetMember require a recipient.
 #[derive(Clone, PartialEq, Message)]
 pub struct Authorize {
     #[prost(bytes, tag = "1")]
@@ -44,6 +44,20 @@ pub struct Forward {
 }
 
 pub type Reply = Result<api::response::Result, Fault>;
+
+/// Maximum ciphertext size in the envelope table and on the wire.
+pub const SECRET_CIPHERTEXT_LIMIT: usize = 8192;
+
+/// Check opaque fields before forwarding and again before storage.
+pub fn validate_secret_send(send: &api::SecretSend) -> Result<(), Fault> {
+    if send.recipient_mailbox.len() != 32
+        || send.request_id.len() != 16
+        || !(1..=SECRET_CIPHERTEXT_LIMIT).contains(&send.ciphertext.len())
+    {
+        return Err(Fault::Invalid);
+    }
+    Ok(())
+}
 
 /// Never put dependency diagnostics or request values in an error response.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
