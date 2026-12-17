@@ -182,22 +182,9 @@ fn send_and_poll_boundaries() {
     }
 }
 
-fn core() -> Arc<Core> {
-    Arc::new(Core {
-        client: reqwest::Client::new(),
-        identity: "https://identity.invalid".parse().unwrap(),
-        messaging: "https://messaging.invalid".parse().unwrap(),
-        limits: Default::default(),
-        bots: Default::default(),
-        voice: Default::default(),
-        capacity: tokio::sync::Semaphore::new(1),
-        trust_proxy: false,
-    })
-}
-
 #[tokio::test]
 async fn router_returns_private_json_and_rejects_before_forwarding() {
-    let core = core();
+    let core = Arc::new(crate::resilience::test_core());
     let app = crate::routes(core.clone());
     let send = |verb, path: &'static str, size| {
         let mut request = Request::builder()
@@ -248,6 +235,23 @@ async fn router_returns_private_json_and_rejects_before_forwarding() {
     let body = to_bytes(overload.into_body(), 512).await.unwrap();
     let body: Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(body["parameters"]["retry_after"], 1);
+}
+
+#[tokio::test]
+async fn bot_reads_share_the_messaging_limit_with_protobuf() {
+    let core = crate::resilience::test_core();
+    let _busy = core.messaging_capacity.try_acquire().unwrap();
+    let result = core
+        .messaging(MessagingRequest {
+            bot: Some(profile(1)),
+            action: Some(MessageAction::Poll(Poll {
+                offset: 0,
+                limit: 1,
+            })),
+            ..Default::default()
+        })
+        .await;
+    assert_eq!(result, Err(Fault::Limited(1).into()));
 }
 
 #[test]
@@ -556,6 +560,44 @@ async fn owner_and_metadata_routes_map_to_explicit_actions() {
         lab.actions.borrow().last(),
         Some(&Action::SetCommands(Default::default()))
     );
+}
+
+#[tokio::test]
+async fn full_update_page_keeps_order_text_and_public_fields() {
+    let bot = profile(1).account.unwrap();
+    let text = "α\n\"".repeat(1024);
+    let updates = (1..=100)
+        .map(|id| {
+            let mut event = incoming(id);
+            event.message.as_mut().unwrap().text = text.clone();
+            event
+        })
+        .collect();
+    let reply = MessagingReply {
+        updates,
+        ..Default::default()
+    };
+    let response = output::respond(output::updates(reply, &bot, 100));
+    assert_eq!(response.headers()[header::CONTENT_TYPE], "application/json");
+    assert_eq!(
+        response.headers()[header::CACHE_CONTROL],
+        "private, no-store"
+    );
+    assert_eq!(response.status(), S::OK);
+    let bytes = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
+    let page: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(page["ok"], true);
+    let results = page["result"].as_array().unwrap();
+    assert_eq!(results.len(), 100);
+    for (index, update) in results.iter().enumerate() {
+        assert_eq!(update["update_id"], index + 1);
+        let message = &update["message"];
+        assert_eq!(message["message_id"], index + 1);
+        assert_eq!(message["text"], text);
+        assert_eq!(message["chat"]["username"], "user_2");
+        assert_eq!(message["from"]["id"], 2);
+        assert!(message.get("request_id").is_none());
+    }
 }
 
 #[test]

@@ -1,7 +1,7 @@
 //! Public protobuf endpoint. Core authenticates every messaging call through identity.
 use axum::{
     RequestExt, Router,
-    body::Bytes,
+    body::{Bytes, HttpBody, to_bytes},
     extract::{ConnectInfo, Request, State},
     response::{IntoResponse, Response},
     routing::{any, post},
@@ -19,11 +19,18 @@ use std::{
     },
     time::{Duration, Instant},
 };
-use tokio::sync::Semaphore;
+use tokio::{
+    sync::Semaphore,
+    time::{timeout, timeout_at},
+};
 
 mod bot;
 mod limits;
+#[cfg(test)]
+mod resilience;
 mod voice;
+
+const UPSTREAM_TIMEOUT: Duration = Duration::from_secs(9);
 
 struct Core {
     client: Client,
@@ -33,6 +40,7 @@ struct Core {
     bots: bot::Admission,
     voice: Mutex<voice::Relay>,
     capacity: Semaphore,
+    messaging_capacity: Semaphore,
     trust_proxy: bool,
 }
 
@@ -113,7 +121,7 @@ impl Core {
             .no_proxy()
             .redirect(Policy::none())
             .connect_timeout(Duration::from_secs(3))
-            .timeout(Duration::from_secs(9))
+            .timeout(UPSTREAM_TIMEOUT)
             .identity(Identity::from_pem(&pem).map_err(invalid)?);
         for root in roots {
             client = client.add_root_certificate(root);
@@ -126,11 +134,25 @@ impl Core {
             bots: bot::Admission::default(),
             voice: Mutex::default(),
             capacity: Semaphore::new(128),
+            // Leave room for Identity and voice if Messaging stops responding.
+            messaging_capacity: Semaphore::new(96),
             trust_proxy: env::var("EW_TRUST_PROXY")
                 .unwrap_or_else(|_| "false".into())
                 .parse()
                 .map_err(|_| io::Error::other("Invalid EW_TRUST_PROXY"))?,
         })
+    }
+
+    async fn call_messaging<T: prost::Message + Default>(
+        &self,
+        path: &str,
+        body: impl prost::Message,
+    ) -> Result<T, Fault> {
+        let _slot = self
+            .messaging_capacity
+            .try_acquire()
+            .map_err(|_| Fault::Limited(1))?;
+        self.call(&self.messaging, path, body).await
     }
 
     async fn call<T: prost::Message + Default>(
@@ -254,7 +276,7 @@ impl Core {
                     parties: Some(parties),
                     request: Some(request),
                 };
-                self.call(&self.messaging, "/v1", forward).await?
+                self.call_messaging("/v1", forward).await?
             }
             _ => self.call(&self.identity, "/v1", request).await?,
         };
@@ -299,6 +321,26 @@ fn metrics() -> String {
     )
 }
 
+// An immediate close with unread data can reset the proxy connection before
+// it sees the retry delay. Drain only small, known-length bodies outside service slots.
+async fn drain_rejected(request: Request) {
+    const LIMIT: usize = 4096;
+    static DRAINS: Semaphore = Semaphore::const_new(64);
+    if request
+        .body()
+        .size_hint()
+        .exact()
+        .is_some_and(|len| len > 0 && len <= LIMIT as u64)
+        && let Ok(_permit) = DRAINS.try_acquire()
+    {
+        let _ = timeout(
+            Duration::from_millis(50),
+            to_bytes(request.into_body(), LIMIT),
+        )
+        .await;
+    }
+}
+
 async fn endpoint(
     State(core): State<Arc<Core>>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
@@ -308,19 +350,24 @@ async fn endpoint(
     // Acquire before buffering the body so slow uploads share the same bound.
     let Ok(_slot) = core.capacity.try_acquire() else {
         FAILURES.limited.fetch_add(1, Relaxed);
+        drain_rejected(request).await;
         return reply(Err(Fault::Limited(1)));
     };
     let ip = match core.client_ip(peer, &request) {
         Ok(ip) => ip,
         Err(fault) => return reply(Err(fault)),
     };
-    let body = match request.extract::<Bytes, _>().await {
-        Ok(body) => body,
-        Err(rejection) => return rejection.into_response(),
-    };
-    let result = match api::Request::decode(body) {
-        Ok(request) => core.process(ip, request).await,
-        Err(_) => Err(Fault::Invalid),
+    // Finish before the runtime's 20 s fallback so timeouts are counted.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(19);
+    let result = match timeout(Duration::from_secs(10), request.extract::<Bytes, _>()).await {
+        Err(_) => Err(Fault::Unavailable),
+        Ok(Err(rejection)) => return rejection.into_response(),
+        Ok(Ok(body)) => match api::Request::decode(body) {
+            Ok(request) => timeout_at(deadline, core.process(ip, request))
+                .await
+                .unwrap_or(Err(Fault::Unavailable)),
+            Err(_) => Err(Fault::Invalid),
+        },
     };
     FAILURES.observe(&result);
     reply(result)
@@ -358,16 +405,7 @@ fn count_local_and_forwarded_failures_once() {
 #[tokio::test]
 async fn overload_precedes_body_extraction_and_releases_capacity() {
     use axum::{body::Body, http::StatusCode};
-    let core = Arc::new(Core {
-        client: Client::new(),
-        identity: Url::parse("https://identity.invalid").unwrap(),
-        messaging: Url::parse("https://messaging.invalid").unwrap(),
-        limits: Mutex::default(),
-        bots: bot::Admission::default(),
-        voice: Mutex::default(),
-        capacity: Semaphore::new(1),
-        trust_proxy: false,
-    });
+    let core = Arc::new(resilience::test_core());
     let too_large = || {
         endpoint(
             State(core.clone()),
