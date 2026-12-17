@@ -4,7 +4,7 @@ use std::{collections::HashMap, net::IpAddr, time::Instant};
 
 #[derive(Default)]
 pub(super) struct Limits {
-    clients: HashMap<IpAddr, [u32; 8]>,
+    clients: HashMap<IpAddr, [u32; 9]>,
     start: Option<Instant>,
 }
 
@@ -27,6 +27,7 @@ impl Limits {
                 elsewire_protocol::secret_request::Action::Send(_) => (3, 120),
                 elsewire_protocol::secret_request::Action::Poll(_) => (4, 1800),
             },
+            Op::Voice(_) => (8, 12000),
             Op::Lookup(_) => (2, 120),
             Op::Send(_) => (3, 120),
             Op::Upload(part) if part.offset == 0 => (3, 120),
@@ -149,6 +150,27 @@ mod tests {
             .check(ip, &Op::Download(Default::default()), now)
             .unwrap();
     }
+    #[test]
+    fn voice_exhaustion_does_not_block_chat_or_transfers() {
+        let now = Instant::now();
+        let ip = "127.0.0.1".parse().unwrap();
+        let mut limits = Limits::default();
+        let poll = Op::Voice(Default::default());
+        for _ in 0..12000 {
+            limits.check(ip, &poll, now).unwrap();
+        }
+        assert_eq!(limits.check(ip, &poll, now), Err(Fault::Limited(60)));
+        limits
+            .check(ip, &Op::CatchUp(Default::default()), now)
+            .unwrap();
+        limits
+            .check(ip, &Op::Download(Default::default()), now)
+            .unwrap();
+        limits
+            .check(ip, &poll, now + std::time::Duration::from_secs(60))
+            .unwrap();
+    }
+
     #[test]
     fn signup_budget_resets_and_is_isolated() {
         let now = Instant::now();

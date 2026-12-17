@@ -195,7 +195,7 @@ checksum = "0e9c71c2167ca323c882b99918929403426e2373ea17242ff5653e0d5e1058be"
 
 [[package]]
 name = "elsewire-protocol"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "prost",
  "prost-build",
@@ -1063,7 +1063,7 @@ dependencies = [
 
 [[package]]
 name = "server-core"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "axum",
  "elsewire-protocol",
@@ -1076,7 +1076,7 @@ dependencies = [
 
 [[package]]
 name = "server-runtime"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "axum",
  "elsewire-protocol",

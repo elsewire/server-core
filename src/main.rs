@@ -22,12 +22,14 @@ use std::{
 use tokio::sync::Semaphore;
 
 mod limits;
+mod voice;
 
 struct Core {
     client: Client,
     identity: Url,
     messaging: Url,
     limits: Mutex<limits::Limits>,
+    voice: Mutex<voice::Relay>,
     capacity: Semaphore,
     trust_proxy: bool,
 }
@@ -47,6 +49,19 @@ fn upstream(key: &'static str) -> io::Result<Url> {
     Ok(url)
 }
 
+fn mailbox(token: &[u8]) -> Result<[u8; 32], Fault> {
+    use sha2::{Digest, Sha256};
+
+    if token.len() != 32 {
+        return Err(Fault::Unauthenticated);
+    }
+    Ok(Sha256::new()
+        .chain_update(b"elsewire/secret-mailbox/v1\0")
+        .chain_update(token)
+        .finalize()
+        .into())
+}
+
 // Only forward this assertion after Identity authenticates the same token.
 // A public mailbox is an address. Supplying it never grants access.
 fn bind_secret(
@@ -54,22 +69,28 @@ fn bind_secret(
     token: &[u8],
 ) -> Result<Option<api::AccountId>, Fault> {
     use api::secret_request::Action;
-    use sha2::{Digest, Sha256};
-
-    if token.len() != 32 {
-        return Err(Fault::Unauthenticated);
-    }
-    input.actor_mailbox = Sha256::new()
-        .chain_update(b"elsewire/secret-mailbox/v1\0")
-        .chain_update(token)
-        .finalize()
-        .to_vec();
+    input.actor_mailbox = mailbox(token)?.into();
     match input.action.as_ref().ok_or(Fault::Invalid)? {
         Action::Send(send) => {
             server_runtime::validate_secret_send(send)?;
             Ok(Some(send.recipient.clone().ok_or(Fault::Invalid)?))
         }
-        Action::Poll(_) => Ok(None),
+        Action::Poll(poll) if i64::try_from(poll.after).is_ok() => Ok(None),
+        Action::Poll(_) => Err(Fault::Invalid),
+    }
+}
+
+// Secret Chat routing only needs account IDs. Keep this an allowlist if
+// Identity adds profile fields in the future.
+fn secret_parties(parties: &mut Parties) {
+    for profile in [&mut parties.actor, &mut parties.recipient]
+        .into_iter()
+        .flatten()
+    {
+        *profile = api::Profile {
+            account: profile.account.take(),
+            ..Default::default()
+        };
     }
 }
 
@@ -100,6 +121,7 @@ impl Core {
             identity: upstream("EW_IDENTITY_URL")?,
             messaging: upstream("EW_MESSAGING_URL")?,
             limits: Mutex::default(),
+            voice: Mutex::default(),
             capacity: Semaphore::new(128),
             trust_proxy: env::var("EW_TRUST_PROXY")
                 .unwrap_or_else(|_| "false".into())
@@ -152,6 +174,26 @@ impl Core {
             .map_err(|_| Fault::Unavailable)?
             .check(ip, op, Instant::now())?;
         let response: api::Response = match op {
+            Op::Voice(input) => {
+                let source = voice::validate(input, &request.token)?;
+                let auth = Authorize {
+                    token: std::mem::take(&mut request.token),
+                    recipient: None,
+                };
+                let parties: Parties = self.call(&self.identity, "/authorize", auth).await?;
+                if let Some(error) = parties.error {
+                    return Ok(Outcome::Error(error));
+                }
+                if parties.actor.is_none() {
+                    return Err(Fault::Unavailable);
+                }
+                let result = self
+                    .voice
+                    .lock()
+                    .map_err(|_| Fault::Unavailable)?
+                    .exchange(source, std::mem::take(input), Instant::now())?;
+                return Ok(Outcome::Voice(result));
+            }
             Op::Secret(_)
             | Op::Community(_)
             | Op::Send(_)
@@ -175,12 +217,15 @@ impl Core {
                     token: std::mem::take(&mut request.token),
                     recipient,
                 };
-                let parties: Parties = self.call(&self.identity, "/authorize", auth).await?;
+                let mut parties: Parties = self.call(&self.identity, "/authorize", auth).await?;
                 if let Some(error) = parties.error {
                     return Ok(Outcome::Error(error));
                 }
                 if parties.actor.is_none() {
                     return Err(Fault::Unavailable);
+                }
+                if matches!(op, Op::Secret(_)) {
+                    secret_parties(&mut parties);
                 }
                 let forward = Forward {
                     parties: Some(parties),
@@ -299,6 +344,7 @@ async fn overload_precedes_body_extraction_and_releases_capacity() {
         identity: Url::parse("https://identity.invalid").unwrap(),
         messaging: Url::parse("https://messaging.invalid").unwrap(),
         limits: Mutex::default(),
+        voice: Mutex::default(),
         capacity: Semaphore::new(1),
         trust_proxy: false,
     });
@@ -324,6 +370,34 @@ async fn overload_precedes_body_extraction_and_releases_capacity() {
 }
 
 #[test]
+fn secret_routing_discards_profile_metadata() {
+    let profile = |id| api::Profile {
+        account: Some(api::AccountId {
+            instance: "test.invalid".into(),
+            id,
+        }),
+        username: format!("user_{id}"),
+        display_name: "Example".into(),
+        bio: "Private".into(),
+    };
+    let mut parties = Parties {
+        actor: Some(profile(1)),
+        recipient: Some(profile(2)),
+        error: None,
+    };
+    secret_parties(&mut parties);
+    for (id, routed) in [(1, parties.actor), (2, parties.recipient)] {
+        assert_eq!(
+            routed,
+            Some(api::Profile {
+                account: profile(id).account,
+                ..Default::default()
+            })
+        );
+    }
+}
+
+#[test]
 fn secret_address_uses_only_the_current_token() {
     use api::secret_request::Action;
     let mut input = api::SecretRequest {
@@ -341,6 +415,13 @@ fn secret_address_uses_only_the_current_token() {
         0xaa, 0x36,
     ];
     assert_eq!(input.actor_mailbox, expected);
+    for (after, result) in [
+        (i64::MAX as u64, Ok(None)),
+        (i64::MAX as u64 + 1, Err(Fault::Invalid)),
+    ] {
+        input.action = Some(Action::Poll(api::SecretPoll { after }));
+        assert_eq!(bind_secret(&mut input, &[0; 32]), result);
+    }
     let recipient = Some(api::AccountId {
         instance: "test.invalid".into(),
         id: 2,
